@@ -123,6 +123,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build unsigned Windows executable
+        shell: bash
         run: |
           set -euo pipefail
           cargo build --locked --release --target x86_64-pc-windows-msvc
