@@ -1,0 +1,25 @@
+[package]
+name = "fourdcompile-errors"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Look up 4D compiler diagnostics and inspect the failing statement, read-only"
+license = "MIT"
+repository = "https://github.com/miyako/4d-compile-errors-cli"
+publish = false
+
+[[bin]]
+name = "4dcompile-errors"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+regex = "1"
+roxmltree = "0.20"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

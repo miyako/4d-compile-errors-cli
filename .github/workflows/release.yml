@@ -1,0 +1,249 @@
+name: Signed CLI release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: 4dcompile-errors-release
+  cancel-in-progress: false
+
+jobs:
+  test:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/ci.yml
+
+  macos:
+    needs: test
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+
+      - name: Build both macOS slices
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target x86_64-apple-darwin
+          cargo build --locked --release --target aarch64-apple-darwin
+
+      - name: Combine, sign and notarize the universal macOS executable
+        env:
+          APPLE_DEVELOPER_ID_CERTIFICATE: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE }}
+          APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+          NOTARYTOOL_APPLE_ID: ${{ secrets.NOTARYTOOL_APPLE_ID }}
+          NOTARYTOOL_TEAM_ID: ${{ secrets.NOTARYTOOL_TEAM_ID }}
+          NOTARYTOOL_PASSWORD: ${{ secrets.NOTARYTOOL_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p dist/signing
+          lipo -create \
+            target/x86_64-apple-darwin/release/4dcompile-errors \
+            target/aarch64-apple-darwin/release/4dcompile-errors \
+            -output dist/signing/4dcompile-errors
+          chmod +x dist/signing/4dcompile-errors
+
+          certificate="$RUNNER_TEMP/4dcompile-errors-signing.p12"
+          keychain="$RUNNER_TEMP/4dcompile-errors-release.keychain-db"
+          trap 'rm -f "$certificate"' EXIT
+          printf '%s' "$APPLE_DEVELOPER_ID_CERTIFICATE" | base64 --decode > "$certificate"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security import "$certificate" -k "$keychain" \
+            -P "$APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain"
+
+          identity="$(security find-identity -v -p codesigning "$keychain" |
+            awk '/"Developer ID Application:/{print $2}')"
+          [[ "$identity" =~ ^[A-Fa-f0-9]{40}$ ]] || {
+            echo "Expected one valid Developer ID Application identity"
+            security find-identity -v -p codesigning "$keychain" || true
+            exit 1
+          }
+          codesign --force --sign "$identity" --options runtime --timestamp \
+            dist/signing/4dcompile-errors
+          codesign --verify --strict --verbose=2 dist/signing/4dcompile-errors
+          lipo -archs dist/signing/4dcompile-errors
+          dist/signing/4dcompile-errors --version
+
+          (cd dist/signing && zip -q -r notary-submission.zip 4dcompile-errors)
+          xcrun notarytool submit dist/signing/notary-submission.zip \
+            --apple-id "$NOTARYTOOL_APPLE_ID" \
+            --team-id "$NOTARYTOOL_TEAM_ID" \
+            --password "$NOTARYTOOL_PASSWORD" \
+            --wait --timeout 20m --output-format json \
+            > dist/signing/notary-receipt.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          receipt = json.loads(Path("dist/signing/notary-receipt.json").read_text())
+          assert receipt["status"] == "Accepted", receipt
+          print("Notarization accepted:", receipt["id"])
+          PY
+
+          tar -cJf dist/4dcompile-errors-macos-universal.tar.xz \
+            -C dist/signing 4dcompile-errors
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 4dcompile-errors-macos
+          path: dist/4dcompile-errors-macos-universal.tar.xz
+          if-no-files-found: error
+          retention-days: 30
+
+  windows-unsigned:
+    needs: test
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+      artifact-digest: ${{ steps.unsigned.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build unsigned Windows executable
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target x86_64-pc-windows-msvc
+          mkdir -p dist/unsigned
+          cp target/x86_64-pc-windows-msvc/release/4dcompile-errors.exe dist/unsigned/
+
+      - uses: actions/upload-artifact@v4
+        id: unsigned
+        with:
+          name: windows-unsigned-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/unsigned/4dcompile-errors.exe
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  windows-sign:
+    needs: windows-unsigned
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: miyako/4d-windows-signing/.github/workflows/sign-windows.yml@6f28286c6ca2cd77828ae12804cd25ab3b1b5bc8
+    with:
+      unsigned-artifact-id: ${{ needs.windows-unsigned.outputs.artifact-id }}
+      unsigned-artifact-digest: ${{ needs.windows-unsigned.outputs.artifact-digest }}
+
+  windows-package:
+    needs: windows-sign
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.windows-sign.outputs.signed-artifact-id }}
+          path: ${{ runner.temp }}/windows-signed
+          merge-multiple: true
+
+      - name: Verify the signed Windows executable and package it
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $binary = Join-Path $env:RUNNER_TEMP 'windows-signed/signed/4dcompile-errors.exe'
+          $evidence = Join-Path $env:RUNNER_TEMP 'windows-signed/evidence.json'
+          if (!(Test-Path -LiteralPath $binary)) { throw "Missing signed executable: $binary" }
+          if (!(Test-Path -LiteralPath $evidence)) { throw "Missing signing evidence: $evidence" }
+          $signature = Get-AuthenticodeSignature -LiteralPath $binary
+          if ($signature.Status -ne 'Valid') {
+            throw "Authenticode status is $($signature.Status)"
+          }
+          & $binary --version
+          New-Item -ItemType Directory -Force -Path dist/release-windows | Out-Null
+          Copy-Item -LiteralPath $binary -Destination dist/release-windows/4dcompile-errors.exe
+          Compress-Archive -Path dist/release-windows/4dcompile-errors.exe `
+            -DestinationPath dist/4dcompile-errors-windows-x64.zip -Force
+          Get-FileHash dist/4dcompile-errors-windows-x64.zip -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  $((Split-Path $_.Path -Leaf))" } |
+            Set-Content -Encoding ascii dist/4dcompile-errors-windows-x64.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 4dcompile-errors-windows
+          path: |
+            dist/4dcompile-errors-windows-x64.zip
+            dist/4dcompile-errors-windows-x64.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    needs: [macos, windows-package]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: 4dcompile-errors-macos
+          path: dist/release
+      - uses: actions/download-artifact@v4
+        with:
+          name: 4dcompile-errors-windows
+          path: dist/release
+
+      - name: Publish the signed release assets
+        run: |
+          set -euo pipefail
+          version="$(python3 - <<'PY'
+          from pathlib import Path
+          import tomllib
+          print(tomllib.loads(Path("Cargo.toml").read_text())["package"]["version"])
+          PY
+          )"
+          tag="v$version"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            echo "tag $tag already exists" >&2
+            exit 1
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "release $tag already exists" >&2
+            exit 1
+          fi
+          cd dist/release
+          sha256sum 4dcompile-errors-macos-universal.tar.xz \
+            4dcompile-errors-windows-x64.zip > SHA256SUMS
+          gh release create "$tag" \
+            ../../dist/release/4dcompile-errors-macos-universal.tar.xz \
+            ../../dist/release/4dcompile-errors-windows-x64.zip \
+            ../../dist/release/4dcompile-errors-windows-x64.sha256 \
+            ../../dist/release/SHA256SUMS \
+            --target "$GITHUB_SHA" \
+            --title "4dcompile-errors $version" \
+            --notes "Signed and notarized 4dcompile-errors CLI release."
