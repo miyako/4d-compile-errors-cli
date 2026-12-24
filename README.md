@@ -30,6 +30,8 @@ publishes:
 
 * `4dcompile-errors-macos-universal.tar.xz` — Developer ID signed and
   notarized; contains the universal `4dcompile-errors` executable.
+* `4dcompile-errors-linux-x64.tar.gz` — unsigned Linux x64 executable.
+* `4dcompile-errors-linux-arm64.tar.gz` — unsigned Linux arm64 executable.
 * `4dcompile-errors-windows-x64.zip` — x64 executable signed through
   `miyako/4d-windows-signing` and Authenticode-verified; contains
   `4dcompile-errors.exe`.

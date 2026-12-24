@@ -1,6 +1,6 @@
 [package]
 name = "fourdcompile-errors"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
 description = "Look up 4D compiler diagnostics and inspect the failing statement, read-only"

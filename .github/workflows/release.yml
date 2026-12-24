@@ -1,4 +1,4 @@
-name: Signed CLI release
+name: CLI release
 
 on:
   workflow_dispatch:
@@ -105,6 +105,46 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  linux:
+    needs: test
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            asset_arch: x64
+          - runner: ubuntu-24.04-arm
+            asset_arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Linux executable
+        env:
+          ASSET_ARCH: ${{ matrix.asset_arch }}
+        run: |
+          set -euo pipefail
+          cargo build --locked --release
+          mkdir -p "dist/linux-${ASSET_ARCH}"
+          cp target/release/4dcompile-errors "dist/linux-${ASSET_ARCH}/"
+          tar -czf "dist/4dcompile-errors-linux-${ASSET_ARCH}.tar.gz" \
+            -C "dist/linux-${ASSET_ARCH}" 4dcompile-errors
+          ./target/release/4dcompile-errors --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 4dcompile-errors-linux-${{ matrix.asset_arch }}
+          path: dist/4dcompile-errors-linux-${{ matrix.asset_arch }}.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+
   windows-unsigned:
     needs: test
     if: github.ref == 'refs/heads/main'
@@ -199,7 +239,7 @@ jobs:
           retention-days: 30
 
   publish:
-    needs: [macos, windows-package]
+    needs: [macos, linux, windows-package]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -213,6 +253,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: 4dcompile-errors-macos
+          path: dist/release
+      - uses: actions/download-artifact@v4
+        with:
+          name: 4dcompile-errors-linux-x64
+          path: dist/release
+      - uses: actions/download-artifact@v4
+        with:
+          name: 4dcompile-errors-linux-arm64
           path: dist/release
       - uses: actions/download-artifact@v4
         with:
@@ -239,12 +287,16 @@ jobs:
           fi
           cd dist/release
           sha256sum 4dcompile-errors-macos-universal.tar.xz \
+            4dcompile-errors-linux-x64.tar.gz \
+            4dcompile-errors-linux-arm64.tar.gz \
             4dcompile-errors-windows-x64.zip > SHA256SUMS
           gh release create "$tag" \
             ../../dist/release/4dcompile-errors-macos-universal.tar.xz \
+            ../../dist/release/4dcompile-errors-linux-x64.tar.gz \
+            ../../dist/release/4dcompile-errors-linux-arm64.tar.gz \
             ../../dist/release/4dcompile-errors-windows-x64.zip \
             ../../dist/release/4dcompile-errors-windows-x64.sha256 \
             ../../dist/release/SHA256SUMS \
             --target "$GITHUB_SHA" \
             --title "4dcompile-errors $version" \
-            --notes "Signed and notarized 4dcompile-errors CLI release."
+            --notes "macOS universal: Developer ID signed and notarized. Windows x64: Authenticode signed. Linux x64 and arm64: unsigned builds."
